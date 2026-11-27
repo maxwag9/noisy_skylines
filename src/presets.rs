@@ -8,8 +8,9 @@ use std::path::Path;
 use glam::{DVec2, Vec2};
 
 #[derive(Deserialize)]
-pub struct PresetFile {
+pub struct PresetFile { // This is the YAML
     name: String,
+    #[serde(default)]
     noises: BTreeMap<String, NoiseDefinition>,
     outputs: BTreeMap<String, String>,
 }
@@ -21,7 +22,7 @@ impl Default for PresetFile {
             "continents".to_owned(),
             NoiseDefinition {
                 seed: 1741,
-                frequency: 0.0050,
+                frequency: 0.00050,
                 octaves: 5,
                 lacunarity: 2.0,
                 gain: 0.50,
@@ -32,7 +33,7 @@ impl Default for PresetFile {
             "mountains".to_owned(),
             NoiseDefinition {
                 seed: 8197,
-                frequency: 0.0180,
+                frequency: 0.00180,
                 octaves: 4,
                 lacunarity: 2.05,
                 gain: 0.48,
