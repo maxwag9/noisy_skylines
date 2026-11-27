@@ -25,7 +25,7 @@ impl Default for PresetFile {
                 frequency: 0.00050,
                 octaves: 5,
                 lacunarity: 2.0,
-                gain: 0.50,
+                gain: 1.0,
             },
         );
 
@@ -36,7 +36,7 @@ impl Default for PresetFile {
                 frequency: 0.00180,
                 octaves: 4,
                 lacunarity: 2.05,
-                gain: 0.48,
+                gain: 1.0,
             },
         );
 
@@ -44,7 +44,7 @@ impl Default for PresetFile {
 
         outputs.insert(
             "height".to_owned(),
-            "fbm(continents) * 1.10 + (ridge(fbm(mountains)) - 0.72) * 0.48".to_owned(),
+            "fbm(continents) * 1.10 + (ridge(fbm(mountains)) - 0.72)".to_owned(),
         );
 
         Self {
@@ -113,10 +113,6 @@ pub fn compile_preset(path: impl AsRef<Path>) -> Result<CompiledPreset, String> 
     compile_preset_file(parsed)
 }
 pub fn compile_preset_file(parsed: PresetFile) -> Result<CompiledPreset, String> {
-    if parsed.noises.is_empty() {
-        return Err("The preset must define at least one noise source".to_owned());
-    }
-
     let mut noises = Vec::with_capacity(parsed.noises.len());
     let mut noise_names = BTreeMap::new();
 
