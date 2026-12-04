@@ -1119,7 +1119,503 @@ pub fn fbm_dvec2_f32(
         0.0
     })
 }
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn hash2_neon(
+    x: uint32x4_t,
+    z: uint32x4_t,
+    seed: i32,
+) -> uint32x4_t {
+    unsafe {
+        let mut h = veorq_u32(
+            vmulq_u32(x, vdupq_n_u32(0x8da6_b343)),
+            vmulq_u32(z, vdupq_n_u32(0xd816_3841)),
+        );
 
+        h = veorq_u32(h, vdupq_n_u32(seed as u32));
+        h = veorq_u32(h, vshrq_n_u32::<13>(h));
+        h = vmulq_u32(h, vdupq_n_u32(0x85eb_ca6b));
+
+        veorq_u32(h, vshrq_n_u32::<16>(h))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn gradient_dot_neon(
+    ix: uint32x4_t,
+    iz: uint32x4_t,
+    dx: float32x4_t,
+    dz: float32x4_t,
+    seed: i32,
+) -> float32x4_t {
+    unsafe {
+        let indices = vandq_u32(
+            hash2_neon(ix, iz, seed),
+            vdupq_n_u32(7),
+        );
+
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let diagonal = vdupq_n_f32(std::f32::consts::FRAC_1_SQRT_2);
+
+        let two_i = vdupq_n_u32(2);
+        let four_i = vdupq_n_u32(4);
+
+        let x_unit = vcltq_u32(indices, two_i);
+        let x_diagonal = vcgeq_u32(indices, four_i);
+        let x_negative = vtstq_u32(indices, vdupq_n_u32(1));
+
+        let gx_abs = vbslq_f32(
+            x_unit,
+            one,
+            vbslq_f32(x_diagonal, diagonal, zero),
+        );
+
+        let gx = vbslq_f32(
+            x_negative,
+            vnegq_f32(gx_abs),
+            gx_abs,
+        );
+
+        let z_nonzero = vcgeq_u32(indices, two_i);
+        let z_unit = vcltq_u32(indices, four_i);
+
+        let z_negative = vorrq_u32(
+            vceqq_u32(indices, vdupq_n_u32(3)),
+            vandq_u32(
+                vcgeq_u32(indices, four_i),
+                vtstq_u32(indices, two_i),
+            ),
+        );
+
+        let gz_abs = vbslq_f32(z_unit, one, diagonal);
+
+        let gz_signed = vbslq_f32(
+            z_negative,
+            vnegq_f32(gz_abs),
+            gz_abs,
+        );
+
+        let gz = vbslq_f32(z_nonzero, gz_signed, zero);
+
+        vaddq_f32(
+            vmulq_f32(gx, dx),
+            vmulq_f32(gz, dz),
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn fade_neon(t: float32x4_t) -> float32x4_t {
+    unsafe {
+        let t2 = vmulq_f32(t, t);
+        let t3 = vmulq_f32(t2, t);
+
+        let inner = vaddq_f32(
+            vmulq_f32(
+                t,
+                vsubq_f32(
+                    vmulq_f32(t, vdupq_n_f32(6.0)),
+                    vdupq_n_f32(15.0),
+                ),
+            ),
+            vdupq_n_f32(10.0),
+        );
+
+        vmulq_f32(t3, inner)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn lerp_neon(
+    a: float32x4_t,
+    b: float32x4_t,
+    t: float32x4_t,
+) -> float32x4_t {
+    unsafe {
+        vaddq_f32(
+            a,
+            vmulq_f32(t, vsubq_f32(b, a)),
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn noise2d_cells_neon(
+    ix: uint32x4_t,
+    iz: uint32x4_t,
+    fx: float32x4_t,
+    fz: float32x4_t,
+    seed: i32,
+) -> float32x4_t {
+    unsafe {
+        let one_i = vdupq_n_u32(1);
+        let one = vdupq_n_f32(1.0);
+
+        let ix1 = vaddq_u32(ix, one_i);
+        let iz1 = vaddq_u32(iz, one_i);
+
+        let n00 = gradient_dot_neon(
+            ix, iz, fx, fz, seed,
+        );
+
+        let n10 = gradient_dot_neon(
+            ix1,
+            iz,
+            vsubq_f32(fx, one),
+            fz,
+            seed,
+        );
+
+        let n01 = gradient_dot_neon(
+            ix,
+            iz1,
+            fx,
+            vsubq_f32(fz, one),
+            seed,
+        );
+
+        let n11 = gradient_dot_neon(
+            ix1,
+            iz1,
+            vsubq_f32(fx, one),
+            vsubq_f32(fz, one),
+            seed,
+        );
+
+        let u = fade_neon(fx);
+        let v = fade_neon(fz);
+
+        let lower = lerp_neon(n00, n10, u);
+        let upper = lerp_neon(n01, n11, u);
+
+        vmulq_f32(
+            lerp_neon(lower, upper, v),
+            vdupq_n_f32(NOISE_SCALE),
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn noise2d_neon(
+    x: float32x4_t,
+    z: float32x4_t,
+    seed: i32,
+) -> float32x4_t {
+    unsafe {
+        let floor_x = vrndmq_f32(x);
+        let floor_z = vrndmq_f32(z);
+
+        let ix = vreinterpretq_u32_s32(
+            vcvtq_s32_f32(floor_x),
+        );
+
+        let iz = vreinterpretq_u32_s32(
+            vcvtq_s32_f32(floor_z),
+        );
+
+        let fx = vsubq_f32(x, floor_x);
+        let fz = vsubq_f32(z, floor_z);
+
+        noise2d_cells_neon(ix, iz, fx, fz, seed)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn fbm_neon(
+    config: &NoiseConfig,
+    x: float32x4_t,
+    z: float32x4_t,
+) -> float32x4_t {
+    unsafe {
+        let mut frequency = config.frequency as f32;
+        let lacunarity = config.lacunarity as f32;
+        let gain = config.gain as f32;
+
+        let mut amplitude = 1.0_f32;
+        let mut amplitude_sum = 0.0_f32;
+        let mut value = vdupq_n_f32(0.0);
+
+        for octave in 0..config.octaves {
+            let seed = config.seed.wrapping_add(
+                (octave as i32).wrapping_mul(1013),
+            );
+
+            let sx = vmulq_f32(
+                x,
+                vdupq_n_f32(frequency),
+            );
+
+            let sz = vmulq_f32(
+                z,
+                vdupq_n_f32(frequency),
+            );
+
+            let octave_value = noise2d_neon(sx, sz, seed);
+
+            value = vaddq_f32(
+                value,
+                vmulq_f32(
+                    octave_value,
+                    vdupq_n_f32(amplitude),
+                ),
+            );
+
+            amplitude_sum += amplitude;
+            frequency *= lacunarity;
+            amplitude *= gain;
+        }
+
+        if amplitude_sum > 0.0 {
+            vdivq_f32(value, vdupq_n_f32(amplitude_sum))
+        } else {
+            vdupq_n_f32(0.0)
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn fbm_dvec2_f32_neon(
+    config: &NoiseConfig,
+    points: &[DVec2; 4],
+) -> Option<[f32; 4]> {
+    unsafe {
+        let mut frequency = config.frequency;
+        let lacunarity = config.lacunarity;
+        let gain = config.gain as f32;
+
+        let mut amplitude = 1.0_f32;
+        let mut amplitude_sum = 0.0_f32;
+        let mut value = vdupq_n_f32(0.0);
+
+        for octave in 0..config.octaves {
+            let mut ix_values = [0_u32; 4];
+            let mut iz_values = [0_u32; 4];
+            let mut fx_values = [0.0_f32; 4];
+            let mut fz_values = [0.0_f32; 4];
+
+            for lane in 0..4 {
+                let (ix, fx) = split_cell(
+                    points[lane].x * frequency,
+                )?;
+
+                let (iz, fz) = split_cell(
+                    points[lane].y * frequency,
+                )?;
+
+                if ix < i32::MIN as i64
+                    || ix >= i32::MAX as i64
+                    || iz < i32::MIN as i64
+                    || iz >= i32::MAX as i64
+                {
+                    return None;
+                }
+
+                ix_values[lane] = ix as i32 as u32;
+                iz_values[lane] = iz as i32 as u32;
+                fx_values[lane] = fx as f32;
+                fz_values[lane] = fz as f32;
+            }
+
+            let seed = config.seed.wrapping_add(
+                (octave as i32).wrapping_mul(1013),
+            );
+
+            let noise = noise2d_cells_neon(
+                vld1q_u32(ix_values.as_ptr()),
+                vld1q_u32(iz_values.as_ptr()),
+                vld1q_f32(fx_values.as_ptr()),
+                vld1q_f32(fz_values.as_ptr()),
+                seed,
+            );
+
+            value = vaddq_f32(
+                value,
+                vmulq_f32(
+                    noise,
+                    vdupq_n_f32(amplitude),
+                ),
+            );
+
+            amplitude_sum += amplitude;
+            frequency *= lacunarity;
+            amplitude *= gain;
+        }
+
+        if amplitude_sum > 0.0 {
+            value = vdivq_f32(
+                value,
+                vdupq_n_f32(amplitude_sum),
+            );
+        }
+
+        let mut result = [0.0_f32; 4];
+        vst1q_f32(result.as_mut_ptr(), value);
+
+        Some(result)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn fade_neon_f64(t: float64x2_t) -> float64x2_t {
+    unsafe {
+        let t2 = vmulq_f64(t, t);
+        let t3 = vmulq_f64(t2, t);
+
+        let inner = vaddq_f64(
+            vmulq_f64(
+                t,
+                vsubq_f64(
+                    vmulq_f64(t, vdupq_n_f64(6.0)),
+                    vdupq_n_f64(15.0),
+                ),
+            ),
+            vdupq_n_f64(10.0),
+        );
+
+        vmulq_f64(t3, inner)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn lerp_neon_f64(
+    a: float64x2_t,
+    b: float64x2_t,
+    t: float64x2_t,
+) -> float64x2_t {
+    unsafe {
+        vaddq_f64(
+            a,
+            vmulq_f64(t, vsubq_f64(b, a)),
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn fbm_dvec2_f64_neon(
+    config: &NoiseConfig,
+    points: &[DVec2; 2],
+) -> Option<[f64; 2]> {
+    unsafe {
+        let mut frequency = config.frequency;
+        let mut amplitude = 1.0_f64;
+        let mut amplitude_sum = 0.0_f64;
+        let mut value = vdupq_n_f64(0.0);
+
+        for octave in 0..config.octaves {
+            let seed = config.seed.wrapping_add(
+                (octave as i32).wrapping_mul(1013),
+            );
+
+            let mut fx_values = [0.0_f64; 2];
+            let mut fz_values = [0.0_f64; 2];
+
+            let mut gx00 = [0.0_f64; 2];
+            let mut gz00 = [0.0_f64; 2];
+            let mut gx10 = [0.0_f64; 2];
+            let mut gz10 = [0.0_f64; 2];
+            let mut gx01 = [0.0_f64; 2];
+            let mut gz01 = [0.0_f64; 2];
+            let mut gx11 = [0.0_f64; 2];
+            let mut gz11 = [0.0_f64; 2];
+
+            for lane in 0..2 {
+                let (ix, fx) = split_cell(
+                    points[lane].x * frequency,
+                )?;
+
+                let (iz, fz) = split_cell(
+                    points[lane].y * frequency,
+                )?;
+
+                let ix1 = ix.wrapping_add(1);
+                let iz1 = iz.wrapping_add(1);
+
+                let i00 = (hash2_i64(ix, iz, seed) & 7) as usize;
+                let i10 = (hash2_i64(ix1, iz, seed) & 7) as usize;
+                let i01 = (hash2_i64(ix, iz1, seed) & 7) as usize;
+                let i11 = (hash2_i64(ix1, iz1, seed) & 7) as usize;
+
+                fx_values[lane] = fx;
+                fz_values[lane] = fz;
+
+                gx00[lane] = GRADIENT_X_F64[i00];
+                gz00[lane] = GRADIENT_Z_F64[i00];
+
+                gx10[lane] = GRADIENT_X_F64[i10];
+                gz10[lane] = GRADIENT_Z_F64[i10];
+
+                gx01[lane] = GRADIENT_X_F64[i01];
+                gz01[lane] = GRADIENT_Z_F64[i01];
+
+                gx11[lane] = GRADIENT_X_F64[i11];
+                gz11[lane] = GRADIENT_Z_F64[i11];
+            }
+
+            let fx = vld1q_f64(fx_values.as_ptr());
+            let fz = vld1q_f64(fz_values.as_ptr());
+
+            let n00 = vaddq_f64(
+                vmulq_f64(vld1q_f64(gx00.as_ptr()), fx),
+                vmulq_f64(vld1q_f64(gz00.as_ptr()), fz),
+            );
+
+            let n10 = vaddq_f64(
+                vmulq_f64(vld1q_f64(gx10.as_ptr()), vsubq_f64(fx, vdupq_n_f64(1.0))),
+                vmulq_f64(vld1q_f64(gz10.as_ptr()), fz),
+            );
+
+            let n01 = vaddq_f64(
+                vmulq_f64(vld1q_f64(gx01.as_ptr()), fx),
+                vmulq_f64(vld1q_f64(gz01.as_ptr()), vsubq_f64(fz, vdupq_n_f64(1.0))),
+            );
+
+            let n11 = vaddq_f64(
+                vmulq_f64(vld1q_f64(gx11.as_ptr()), vsubq_f64(fx, vdupq_n_f64(1.0))),
+                vmulq_f64(vld1q_f64(gz11.as_ptr()), vsubq_f64(fz, vdupq_n_f64(1.0))),
+            );
+
+            let u = fade_neon_f64(fx);
+            let v = fade_neon_f64(fz);
+
+            let lower = lerp_neon_f64(n00, n10, u);
+            let upper = lerp_neon_f64(n01, n11, u);
+
+            let noise = vmulq_f64(
+                lerp_neon_f64(lower, upper, v),
+                vdupq_n_f64(NOISE_SCALE_F64),
+            );
+
+            value = vaddq_f64(
+                value,
+                vmulq_f64(noise, vdupq_n_f64(amplitude)),
+            );
+
+            amplitude_sum += amplitude;
+            frequency *= config.lacunarity;
+            amplitude *= config.gain;
+        }
+
+        if amplitude_sum > 0.0 {
+            value = vdivq_f64(
+                value,
+                vdupq_n_f64(amplitude_sum),
+            );
+        }
+
+        let mut result = [0.0_f64; 2];
+        vst1q_f64(result.as_mut_ptr(), value);
+
+        Some(result)
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]

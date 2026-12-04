@@ -1,5 +1,15 @@
-use crate::presets::{CompiledPreset, NoiseConfig, fbm_dvec2_f32, fbm_dvec2_f32_avx2_fma, fbm_f64, fbm_scalar};
+use crate::presets::{CompiledPreset, NoiseConfig, fbm_dvec2_f32, fbm_f64, fbm_scalar};
 use std::collections::BTreeMap;
+
+#[cfg(target_arch = "x86_64")]
+use crate::presets::fbm_dvec2_f32_avx2_fma;
+
+#[cfg(target_arch = "aarch64")]
+use crate::presets::{
+    fbm_dvec2_f32_neon,
+    fbm_dvec2_f64_neon,
+    fbm_neon,
+};
 
 #[cfg(target_arch = "x86_64")]
 use crate::presets::{
@@ -8,9 +18,15 @@ use crate::presets::{
     fbm_avx512_fma,
     fbm_scalar_fma,
 };
+
 use glam::{DVec2, Vec2};
+
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+
 use strum_macros::Display;
 
 #[derive(Clone, Copy, Debug)]
@@ -538,7 +554,44 @@ impl GenPoint for DVec2 {
 
             return Ok(());
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut offset = 0;
 
+            while offset + 4 <= points.len() {
+                let batch: &[DVec2; 4] = points[offset..offset + 4]
+                    .try_into()
+                    .unwrap();
+
+                if let Some(values) = unsafe {
+                    fbm_dvec2_f32_neon(config, batch)
+                } {
+                    output[offset..offset + 4].copy_from_slice(&values);
+                } else {
+                    for lane in 0..4 {
+                        let index = offset + lane;
+
+                        output[index] = fbm_dvec2_f32(
+                            config,
+                            points[index],
+                        )
+                            .ok_or(index)?;
+                    }
+                }
+
+                offset += 4;
+            }
+
+            for index in offset..points.len() {
+                output[index] = fbm_dvec2_f32(
+                    config,
+                    points[index],
+                )
+                    .ok_or(index)?;
+            }
+
+            return Ok(());
+        }
         for (index, (point, destination)) in points
             .iter()
             .zip(output.iter_mut())
@@ -560,6 +613,7 @@ pub enum GenBackend {
     AvxFma,
     Avx,
     Sse2,
+    Neon,
     Scalar,
 }
 
@@ -588,17 +642,26 @@ impl GenBackend {
                 Self::Sse2 => {
                     is_x86_feature_detected!("sse2")
                 }
+                Self::Neon => false,
                 Self::Scalar => true,
             }
         }
 
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            matches!(self, Self::Neon | Self::Scalar)
+        }
+
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             matches!(self, Self::Scalar)
         }
     }
 
     pub fn detected() -> Self {
+        if Self::Neon.is_supported() {
+            return Self::Neon;
+        }
         if Self::Avx512F.is_supported() {
             return Self::Avx512F;
         }
@@ -1484,7 +1547,290 @@ define_f64_simd_executor!(
     _mm512_div_pd,
     _mm512_andnot_pd
 );
+#[cfg(target_arch = "aarch64")]
+unsafe fn execute_neon_f32_inner<P: GenPoint>(
+    preset: &CompiledPreset,
+    points: &[P],
+) -> Result<Vec<f32>, GenerationError> {
+    unsafe {
+        let program = &preset.program;
 
+        let mut registers: Vec<float32x4_t> =
+            vec![vdupq_n_f32(0.0); program.register_count];
+
+        let mut scalar_registers =
+            vec![0.0_f32; program.register_count];
+
+        let vector_count = points.len() / 4 * 4;
+
+        let mut output = Vec::with_capacity(points.len());
+
+        let mut base = 0;
+
+        while base < vector_count {
+            let (xs, zs) =
+                load_point_batch_f32::<P, 4>(points, base);
+
+            let x_values = vld1q_f32(xs.as_ptr());
+            let z_values = vld1q_f32(zs.as_ptr());
+
+            for instruction in &program.instructions {
+                match *instruction {
+                    Instruction::Input { dst, axis } => {
+                        registers[dst as usize] = match axis {
+                            Axis::X => x_values,
+                            Axis::Z => z_values,
+                        };
+                    }
+
+                    Instruction::Constant {
+                        dst,
+                        value_f32,
+                        ..
+                    } => {
+                        registers[dst as usize] =
+                            vdupq_n_f32(value_f32);
+                    }
+
+                    Instruction::Add { dst, a, b } => {
+                        registers[dst as usize] = vaddq_f32(
+                            registers[a as usize],
+                            registers[b as usize],
+                        );
+                    }
+
+                    Instruction::Sub { dst, a, b } => {
+                        registers[dst as usize] = vsubq_f32(
+                            registers[a as usize],
+                            registers[b as usize],
+                        );
+                    }
+
+                    Instruction::Mul { dst, a, b } => {
+                        registers[dst as usize] = vmulq_f32(
+                            registers[a as usize],
+                            registers[b as usize],
+                        );
+                    }
+
+                    Instruction::Div { dst, a, b } => {
+                        registers[dst as usize] = vdivq_f32(
+                            registers[a as usize],
+                            registers[b as usize],
+                        );
+                    }
+
+                    Instruction::Fbm { dst, noise } => {
+                        let config = &preset.noises[noise as usize];
+
+                        registers[dst as usize] =
+                            if P::PRECISE_F32_FBM {
+                                let mut values = [0.0_f32; 4];
+
+                                P::fbm_f32_batch(
+                                    config,
+                                    &points[base..base + 4],
+                                    &mut values,
+                                )
+                                    .map_err(|index| {
+                                        GenerationError::CoordinateOutOfRange {
+                                            index: base + index,
+                                        }
+                                    })?;
+
+                                vld1q_f32(values.as_ptr())
+                            } else {
+                                fbm_neon(config, x_values, z_values)
+                            };
+                    }
+
+                    Instruction::Ridge { dst, source } => {
+                        registers[dst as usize] = vsubq_f32(
+                            vdupq_n_f32(1.0),
+                            vabsq_f32(registers[source as usize]),
+                        );
+                    }
+
+                    Instruction::Abs { dst, source } => {
+                        registers[dst as usize] =
+                            vabsq_f32(registers[source as usize]);
+                    }
+                }
+            }
+
+            let mut values = [0.0_f32; 4];
+
+            vst1q_f32(
+                values.as_mut_ptr(),
+                registers[program.output as usize],
+            );
+
+            output.extend_from_slice(&values);
+
+            base += 4;
+        }
+
+        if vector_count < points.len() {
+            execute_scalar_f32(
+                preset,
+                &points[vector_count..],
+                &mut output,
+                vector_count,
+                &mut scalar_registers,
+            )?;
+        }
+
+        Ok(output)
+    }
+}
+#[cfg(target_arch = "aarch64")]
+unsafe fn execute_neon_f64_inner<P: GenPoint>(
+    preset: &CompiledPreset,
+    points: &[P],
+) -> Result<Vec<f64>, GenerationError> {
+    unsafe {
+        let program = &preset.program;
+
+        let mut registers: Vec<float64x2_t> =
+            vec![vdupq_n_f64(0.0); program.register_count];
+
+        let mut scalar_registers =
+            vec![0.0_f64; program.register_count];
+
+        let vector_count = points.len() / 2 * 2;
+
+        let mut output = Vec::with_capacity(points.len());
+
+        let mut base = 0;
+
+        while base < vector_count {
+            let (xs, zs) =
+                load_point_batch_f64::<P, 2>(points, base);
+
+            let x_values = vld1q_f64(xs.as_ptr());
+            let z_values = vld1q_f64(zs.as_ptr());
+
+            for instruction in &program.instructions {
+                match *instruction {
+                    Instruction::Input { dst, axis } => {
+                        registers[dst as usize] = match axis {
+                            Axis::X => x_values,
+                            Axis::Z => z_values,
+                        };
+                    }
+
+                    Instruction::Constant {
+                        dst,
+                        value_f64,
+                        ..
+                    } => {
+                        registers[dst as usize] =
+                            vdupq_n_f64(value_f64);
+                    }
+
+                    Instruction::Add { dst, a, b } => {
+                        registers[dst as usize] = vaddq_f64(
+                            registers[a as usize],
+                            registers[b as usize],
+                        );
+                    }
+
+                    Instruction::Sub { dst, a, b } => {
+                        registers[dst as usize] = vsubq_f64(
+                            registers[a as usize],
+                            registers[b as usize],
+                        );
+                    }
+
+                    Instruction::Mul { dst, a, b } => {
+                        registers[dst as usize] = vmulq_f64(
+                            registers[a as usize],
+                            registers[b as usize],
+                        );
+                    }
+
+                    Instruction::Div { dst, a, b } => {
+                        registers[dst as usize] = vdivq_f64(
+                            registers[a as usize],
+                            registers[b as usize],
+                        );
+                    }
+
+                    Instruction::Fbm { dst, noise } => {
+                        let config = &preset.noises[noise as usize];
+
+                        let pair = [
+                            points[base].into_dvec2(),
+                            points[base + 1].into_dvec2(),
+                        ];
+
+                        let values = match fbm_dvec2_f64_neon(
+                            config,
+                            &pair,
+                        ) {
+                            Some(values) => values,
+                            None => {
+                                let mut values = [0.0_f64; 2];
+
+                                for lane in 0..2 {
+                                    values[lane] = fbm_f64(
+                                        config,
+                                        pair[lane],
+                                    )
+                                        .ok_or(
+                                            GenerationError::CoordinateOutOfRange {
+                                                index: base + lane,
+                                            },
+                                        )?;
+                                }
+
+                                values
+                            }
+                        };
+
+                        registers[dst as usize] =
+                            vld1q_f64(values.as_ptr());
+                    }
+
+                    Instruction::Ridge { dst, source } => {
+                        registers[dst as usize] = vsubq_f64(
+                            vdupq_n_f64(1.0),
+                            vabsq_f64(registers[source as usize]),
+                        );
+                    }
+
+                    Instruction::Abs { dst, source } => {
+                        registers[dst as usize] =
+                            vabsq_f64(registers[source as usize]);
+                    }
+                }
+            }
+
+            let mut values = [0.0_f64; 2];
+
+            vst1q_f64(
+                values.as_mut_ptr(),
+                registers[program.output as usize],
+            );
+
+            output.extend_from_slice(&values);
+
+            base += 2;
+        }
+
+        if vector_count < points.len() {
+            execute_scalar_f64(
+                preset,
+                &points[vector_count..],
+                &mut output,
+                vector_count,
+                &mut scalar_registers,
+            )?;
+        }
+
+        Ok(output)
+    }
+}
 fn execute_f32<P: GenPoint>(
     preset: &CompiledPreset,
     points: &[P],
@@ -1537,6 +1883,38 @@ fn execute_f32<P: GenPoint>(
         GenBackend::Avx512F => unsafe {
             execute_avx512_f32_inner(preset, points)
         },
+
+        GenBackend::Neon => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                unsafe {
+                    execute_neon_f32_inner(preset, points)
+                }
+            }
+
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                unreachable!("NEON backend selected on a non-AArch64 target")
+            }
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        _ => {
+            let mut registers =
+                vec![0.0_f32; preset.program.register_count];
+
+            let mut output = Vec::with_capacity(points.len());
+
+            execute_scalar_f32(
+                preset,
+                points,
+                &mut output,
+                0,
+                &mut registers,
+            )?;
+
+            Ok(output)
+        }
     }
 }
 
@@ -1580,6 +1958,38 @@ fn execute_f64<P: GenPoint>(
         | GenBackend::Avx2Fma => unsafe {
             execute_avx_f64_inner(preset, points)
         },
+
+        GenBackend::Neon => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                unsafe {
+                    execute_neon_f64_inner(preset, points)
+                }
+            }
+
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                unreachable!("NEON backend selected on a non-AArch64 target")
+            }
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        _ => {
+            let mut registers =
+                vec![0.0_f64; preset.program.register_count];
+
+            let mut output = Vec::with_capacity(points.len());
+
+            execute_scalar_f64(
+                preset,
+                points,
+                &mut output,
+                0,
+                &mut registers,
+            )?;
+
+            Ok(output)
+        }
     }
 }
 
