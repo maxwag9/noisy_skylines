@@ -1,6 +1,6 @@
 [package]
 name = "noisy_skylines"
-version = "0.2.4-b"
+version = "0.2.4-c"
 edition = "2024"
 
 [dependencies]
