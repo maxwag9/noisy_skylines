@@ -33,6 +33,6 @@
 
 pub mod compiler;
 pub mod presets;
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[cfg(all(feature = "sve", target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod sve;
 pub mod build;

@@ -10,5 +10,8 @@ glam = "0.34"
 strum_macros = "0.28.0"
 cc = "1.13.0"
 
+[features]
+sve = ["dep:cc"]
+
 [build-dependencies]
-cc = "1"
+cc = { version = "1.13.0", optional = true }
