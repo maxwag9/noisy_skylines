@@ -1,8 +1,11 @@
-use crate::presets::{CompiledPreset, NoiseConfig, fbm_dvec2_f32, fbm_f64, fbm_scalar};
+use crate::presets::{fbm_dvec2_f32, fbm_f64, fbm_scalar, CompiledPreset, NoiseConfig};
 use std::collections::BTreeMap;
 
 #[cfg(target_arch = "x86_64")]
-use crate::presets::fbm_dvec2_f32_avx2_fma;
+use crate::presets::{
+    fbm_dvec2_f32_avx2_fma,
+    fbm_dvec2_f64_avx2_fma,
+};
 
 #[cfg(target_arch = "aarch64")]
 use crate::presets::{
@@ -518,38 +521,37 @@ impl GenPoint for DVec2 {
         if is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("fma")
         {
+            let mut point_chunks = points.chunks_exact(8);
+            let mut output_chunks = output.chunks_exact_mut(8);
             let mut offset = 0;
 
-            while offset + 8 <= points.len() {
-                let batch: &[DVec2; 8] = points[offset..offset + 8]
-                    .try_into()
-                    .unwrap();
+            for (point_chunk, output_chunk) in
+                (&mut point_chunks).zip(&mut output_chunks)
+            {
+                let batch: &[DVec2; 8] = point_chunk.try_into().unwrap();
 
-                if let Some(values) = unsafe {
-                    fbm_dvec2_f32_avx2_fma(config, batch)
-                } {
-                    output[offset..offset + 8].copy_from_slice(&values);
-                } else {
-                    for lane in 0..8 {
-                        let index = offset + lane;
-
-                        output[index] = fbm_dvec2_f32(
-                            config,
-                            points[index],
-                        )
-                            .ok_or(index)?;
+                match unsafe { fbm_dvec2_f32_avx2_fma(config, batch) } {
+                    Some(values) => output_chunk.copy_from_slice(&values),
+                    None => {
+                        for lane in 0..8 {
+                            output_chunk[lane] =
+                                fbm_dvec2_f32(config, point_chunk[lane])
+                                    .ok_or(offset + lane)?;
+                        }
                     }
                 }
 
                 offset += 8;
             }
 
-            for index in offset..points.len() {
-                output[index] = fbm_dvec2_f32(
-                    config,
-                    points[index],
-                )
-                    .ok_or(index)?;
+            for (lane, (point, destination)) in point_chunks
+                .remainder()
+                .iter()
+                .zip(output_chunks.into_remainder())
+                .enumerate()
+            {
+                *destination = fbm_dvec2_f32(config, *point)
+                    .ok_or(offset + lane)?;
             }
 
             return Ok(());
@@ -614,6 +616,7 @@ pub enum GenBackend {
     Avx,
     Sse2,
     Neon,
+    Sve,
     Scalar,
 }
 
@@ -622,32 +625,33 @@ impl GenBackend {
         #[cfg(target_arch = "x86_64")]
         {
             match self {
-                Self::Avx512F => {
-                    is_x86_feature_detected!("avx512f")
-                }
+                Self::Avx512F => is_x86_feature_detected!("avx512f"),
                 Self::Avx2Fma => {
                     is_x86_feature_detected!("avx2")
                         && is_x86_feature_detected!("fma")
                 }
-                Self::Avx2 => {
-                    is_x86_feature_detected!("avx2")
-                }
+                Self::Avx2 => is_x86_feature_detected!("avx2"),
                 Self::AvxFma => {
                     is_x86_feature_detected!("avx")
                         && is_x86_feature_detected!("fma")
                 }
-                Self::Avx => {
-                    is_x86_feature_detected!("avx")
-                }
-                Self::Sse2 => {
-                    is_x86_feature_detected!("sse2")
-                }
-                Self::Neon => false,
+                Self::Avx => is_x86_feature_detected!("avx"),
+                Self::Sse2 => is_x86_feature_detected!("sse2"),
+                Self::Sve | Self::Neon => false,
                 Self::Scalar => true,
             }
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            match self {
+                Self::Sve => std::arch::is_aarch64_feature_detected!("sve"),
+                Self::Neon | Self::Scalar => true,
+                _ => false,
+            }
+        }
+
+        #[cfg(all(target_arch = "aarch64", not(target_os = "linux")))]
         {
             matches!(self, Self::Neon | Self::Scalar)
         }
@@ -659,6 +663,10 @@ impl GenBackend {
     }
 
     pub fn detected() -> Self {
+        if Self::Sve.is_supported() {
+            return Self::Sve;
+        }
+
         if Self::Neon.is_supported() {
             return Self::Neon;
         }
@@ -982,7 +990,45 @@ fn load_point_batch_f64<P: GenPoint, const LANES: usize>(
 
     (xs, zs)
 }
+fn fbm_dvec2_f64_scalar_batch<const LANES: usize>(
+    config: &NoiseConfig,
+    points: &[DVec2; LANES],
+    output: &mut [f64; LANES],
+) -> Result<(), usize> {
+    for lane in 0..LANES {
+        output[lane] = fbm_f64(
+            config,
+            points[lane],
+        )
+            .ok_or(lane)?;
+    }
 
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fbm_dvec2_f64_avx2_fma_batch(
+    config: &NoiseConfig,
+    points: &[DVec2; 4],
+    output: &mut [f64; 4],
+) -> Result<(), usize> {
+    unsafe {
+        if let Some(values) = fbm_dvec2_f64_avx2_fma(
+            config,
+            points,
+        ) {
+            *output = values;
+            return Ok(());
+        }
+
+        fbm_dvec2_f64_scalar_batch(
+            config,
+            points,
+            output,
+        )
+    }
+}
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 unsafe fn fbm_avx_batch(
@@ -1350,7 +1396,8 @@ macro_rules! define_f64_simd_executor {
         $sub:ident,
         $mul:ident,
         $div:ident,
-        $andnot:ident
+        $andnot:ident,
+        $fbm_batch:ident
     ) => {
         #[target_feature(enable = $feature)]
         unsafe fn $name<P: GenPoint>(
@@ -1427,24 +1474,28 @@ macro_rules! define_f64_simd_executor {
                             }
 
                             Instruction::Fbm { dst, noise } => {
-                                let config = &preset.noises[noise as usize];
-                                let mut values = [0.0_f64; $lanes];
+    let config = &preset.noises[noise as usize];
 
-                                for lane in 0..$lanes {
-                                    values[lane] = fbm_f64(
-                                        config,
-                                        points[base + lane].into_dvec2(),
-                                    )
-                                    .ok_or(
-                                        GenerationError::CoordinateOutOfRange {
-                                            index: base + lane,
-                                        },
-                                    )?;
-                                }
+    let batch_points: [DVec2; $lanes] =
+        std::array::from_fn(|lane| {
+            points[base + lane].into_dvec2()
+        });
 
-                                registers[dst as usize] =
-                                    $load(values.as_ptr());
-                            }
+    let mut values = [0.0_f64; $lanes];
+
+    $fbm_batch(
+        config,
+        &batch_points,
+        &mut values,
+    )
+    .map_err(|lane| {
+        GenerationError::CoordinateOutOfRange {
+            index: base + lane,
+        }
+    })?;
+
+    registers[dst as usize] = $load(values.as_ptr());
+}
 
                             Instruction::Ridge { dst, source } => {
                                 let absolute = $andnot(
@@ -1511,7 +1562,8 @@ define_f64_simd_executor!(
     _mm_sub_pd,
     _mm_mul_pd,
     _mm_div_pd,
-    _mm_andnot_pd
+    _mm_andnot_pd,
+    fbm_dvec2_f64_scalar_batch
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -1528,7 +1580,8 @@ define_f64_simd_executor!(
     _mm256_sub_pd,
     _mm256_mul_pd,
     _mm256_div_pd,
-    _mm256_andnot_pd
+    _mm256_andnot_pd,
+    fbm_dvec2_f64_scalar_batch
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -1545,7 +1598,25 @@ define_f64_simd_executor!(
     _mm512_sub_pd,
     _mm512_mul_pd,
     _mm512_div_pd,
-    _mm512_andnot_pd
+    _mm512_andnot_pd,
+    fbm_dvec2_f64_scalar_batch
+);
+#[cfg(target_arch = "x86_64")]
+define_f64_simd_executor!(
+    execute_avx2_fma_f64_inner,
+    "avx2,fma",
+    __m256d,
+    4,
+    _mm256_loadu_pd,
+    _mm256_storeu_pd,
+    _mm256_setzero_pd,
+    _mm256_set1_pd,
+    _mm256_add_pd,
+    _mm256_sub_pd,
+    _mm256_mul_pd,
+    _mm256_div_pd,
+    _mm256_andnot_pd,
+    fbm_dvec2_f64_avx2_fma_batch
 );
 #[cfg(target_arch = "aarch64")]
 unsafe fn execute_neon_f32_inner<P: GenPoint>(
@@ -1897,7 +1968,16 @@ fn execute_f32<P: GenPoint>(
                 unreachable!("NEON backend selected on a non-AArch64 target")
             }
         }
-
+        GenBackend::Sve => {
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            {
+                crate::sve::execute_f32(preset, points)
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+            {
+                unreachable!("SVE backend selected on an unsupported target")
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
         _ => {
             let mut registers =
@@ -1952,10 +2032,14 @@ fn execute_f64<P: GenPoint>(
         },
 
         #[cfg(target_arch = "x86_64")]
+        GenBackend::Avx2Fma => unsafe {
+            execute_avx2_fma_f64_inner(preset, points)
+        },
+
+        #[cfg(target_arch = "x86_64")]
         GenBackend::Avx
         | GenBackend::AvxFma
-        | GenBackend::Avx2
-        | GenBackend::Avx2Fma => unsafe {
+        | GenBackend::Avx2 => unsafe {
             execute_avx_f64_inner(preset, points)
         },
 
@@ -1972,7 +2056,16 @@ fn execute_f64<P: GenPoint>(
                 unreachable!("NEON backend selected on a non-AArch64 target")
             }
         }
-
+        GenBackend::Sve => {
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            {
+                crate::sve::execute_f64(preset, points)
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+            {
+                unreachable!("SVE backend selected on an unsupported target")
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
         _ => {
             let mut registers =

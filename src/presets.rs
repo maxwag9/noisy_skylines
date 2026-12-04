@@ -326,7 +326,149 @@ unsafe fn hash2_avx2(x: __m256i, z: __m256i, seed: i32) -> __m256i {
     h = _mm256_mullo_epi32(h, _mm256_set1_epi32(0x85eb_ca6b_u32 as i32));
     _mm256_xor_si256(h, _mm256_srli_epi32::<16>(h))
 }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hash2_i32x4_avx2(
+    x: __m128i,
+    z: __m128i,
+    seed: i32,
+) -> __m128i {
+    unsafe {
+        let mut h = _mm_xor_si128(
+            _mm_mullo_epi32(
+                x,
+                _mm_set1_epi32(0x8da6_b343_u32 as i32),
+            ),
+            _mm_mullo_epi32(
+                z,
+                _mm_set1_epi32(0xd816_3841_u32 as i32),
+            ),
+        );
 
+        h = _mm_xor_si128(h, _mm_set1_epi32(seed));
+        h = _mm_xor_si128(h, _mm_srli_epi32::<13>(h));
+
+        h = _mm_mullo_epi32(
+            h,
+            _mm_set1_epi32(0x85eb_ca6b_u32 as i32),
+        );
+
+        _mm_xor_si128(h, _mm_srli_epi32::<16>(h))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gradient_pair_avx2_f64(
+    ix: __m128i,
+    iz: __m128i,
+    seed: i32,
+) -> (__m256d, __m256d) {
+    unsafe {
+        let indices = _mm_and_si128(
+            hash2_i32x4_avx2(ix, iz, seed),
+            _mm_set1_epi32(7),
+        );
+
+        let indices_f64 = _mm256_cvtepi32_pd(indices);
+
+        let zero = _mm256_setzero_pd();
+        let one = _mm256_set1_pd(1.0);
+        let diagonal = _mm256_set1_pd(
+            std::f64::consts::FRAC_1_SQRT_2,
+        );
+
+        let two = _mm256_set1_pd(2.0);
+        let three = _mm256_set1_pd(3.0);
+        let four = _mm256_set1_pd(4.0);
+        let six = _mm256_set1_pd(6.0);
+
+        let x_unit = _mm256_cmp_pd::<_CMP_LT_OQ>(
+            indices_f64,
+            two,
+        );
+
+        let x_diagonal = _mm256_cmp_pd::<_CMP_GE_OQ>(
+            indices_f64,
+            four,
+        );
+
+        let gx_unit = _mm256_blendv_pd(
+            zero,
+            one,
+            x_unit,
+        );
+
+        let gx_abs = _mm256_blendv_pd(
+            gx_unit,
+            diagonal,
+            x_diagonal,
+        );
+
+        let odd_indices = _mm_and_si128(
+            indices,
+            _mm_set1_epi32(1),
+        );
+
+        let odd_values = _mm256_cvtepi32_pd(odd_indices);
+
+        let gx_negative = _mm256_cmp_pd::<_CMP_GT_OQ>(
+            odd_values,
+            zero,
+        );
+
+        let gx = _mm256_blendv_pd(
+            gx_abs,
+            _mm256_sub_pd(zero, gx_abs),
+            gx_negative,
+        );
+
+        let z_unit = _mm256_cmp_pd::<_CMP_GE_OQ>(
+            indices_f64,
+            two,
+        );
+
+        let z_diagonal = _mm256_cmp_pd::<_CMP_GE_OQ>(
+            indices_f64,
+            four,
+        );
+
+        let gz_unit = _mm256_blendv_pd(
+            zero,
+            one,
+            z_unit,
+        );
+
+        let gz_abs = _mm256_blendv_pd(
+            gz_unit,
+            diagonal,
+            z_diagonal,
+        );
+
+        let z_is_three = _mm256_cmp_pd::<_CMP_EQ_OQ>(
+            indices_f64,
+            three,
+        );
+
+        let z_is_six_or_more = _mm256_cmp_pd::<_CMP_GE_OQ>(
+            indices_f64,
+            six,
+        );
+
+        let gz_negative = _mm256_or_pd(
+            z_is_three,
+            z_is_six_or_more,
+        );
+
+        let gz = _mm256_blendv_pd(
+            gz_abs,
+            _mm256_sub_pd(zero, gz_abs),
+            gz_negative,
+        );
+
+        (gx, gz)
+    }
+}
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn gradient_dot_avx2(
@@ -538,12 +680,16 @@ pub unsafe fn fbm_scalar_fma(
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn gradient_dot_avx2_fma(
     ix: __m256i,
     iz: __m256i,
     dx: __m256,
     dz: __m256,
     seed: i32,
+    gradient_x: __m256,
+    gradient_z: __m256,
 ) -> __m256 {
     unsafe {
         let indices = _mm256_and_si256(
@@ -551,8 +697,8 @@ unsafe fn gradient_dot_avx2_fma(
             _mm256_set1_epi32(7),
         );
 
-        let gx = _mm256_i32gather_ps(GRADIENT_X.as_ptr(), indices, 4);
-        let gz = _mm256_i32gather_ps(GRADIENT_Z.as_ptr(), indices, 4);
+        let gx = _mm256_permutevar8x32_ps(gradient_x, indices);
+        let gz = _mm256_permutevar8x32_ps(gradient_z, indices);
 
         _mm256_fmadd_ps(gx, dx, _mm256_mul_ps(gz, dz))
     }
@@ -600,15 +746,16 @@ pub unsafe fn noise2d_avx2_fma(
         let fx = _mm256_sub_ps(x, floor_x);
         let fz = _mm256_sub_ps(z, floor_z);
         let one = _mm256_set1_ps(1.0);
-
-        let n00 = gradient_dot_avx2_fma(ix, iz, fx, fz, seed);
+        let gradient_x = _mm256_loadu_ps(GRADIENT_X.as_ptr());
+        let gradient_z = _mm256_loadu_ps(GRADIENT_Z.as_ptr());
+        let n00 = gradient_dot_avx2_fma(ix, iz, fx, fz, seed, gradient_x, gradient_z);
 
         let n10 = gradient_dot_avx2_fma(
             _mm256_add_epi32(ix, _mm256_set1_epi32(1)),
             iz,
             _mm256_sub_ps(fx, one),
             fz,
-            seed,
+            seed, gradient_x, gradient_z
         );
 
         let n01 = gradient_dot_avx2_fma(
@@ -616,7 +763,7 @@ pub unsafe fn noise2d_avx2_fma(
             _mm256_add_epi32(iz, _mm256_set1_epi32(1)),
             fx,
             _mm256_sub_ps(fz, one),
-            seed,
+            seed, gradient_x, gradient_z
         );
 
         let n11 = gradient_dot_avx2_fma(
@@ -624,7 +771,7 @@ pub unsafe fn noise2d_avx2_fma(
             _mm256_add_epi32(iz, _mm256_set1_epi32(1)),
             _mm256_sub_ps(fx, one),
             _mm256_sub_ps(fz, one),
-            seed,
+            seed, gradient_x, gradient_z
         );
 
         let u = fade_avx2_fma(fx);
@@ -888,7 +1035,372 @@ const GRADIENT_Z_F64: [f64; 8] = [
 ];
 
 const NOISE_SCALE_F64: f64 = std::f64::consts::SQRT_2;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fade_avx2_f64_fma(t: __m256d) -> __m256d {
+    unsafe {
+        let six = _mm256_set1_pd(6.0);
+        let fifteen = _mm256_set1_pd(-15.0);
+        let ten = _mm256_set1_pd(10.0);
 
+        let t2 = _mm256_mul_pd(t, t);
+        let t3 = _mm256_mul_pd(t2, t);
+
+        let inner = _mm256_fmadd_pd(
+            t,
+            _mm256_fmadd_pd(t, six, fifteen),
+            ten,
+        );
+
+        _mm256_mul_pd(t3, inner)
+    }
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn deinterleave_dvec2_avx2_permuted(
+    points: &[DVec2; 8],
+) -> (__m256d, __m256d, __m256d, __m256d) {
+    unsafe {
+        let ptr = points.as_ptr().cast::<f64>();
+
+        let p0 = _mm256_loadu_pd(ptr);
+        let p1 = _mm256_loadu_pd(ptr.add(4));
+        let p2 = _mm256_loadu_pd(ptr.add(8));
+        let p3 = _mm256_loadu_pd(ptr.add(12));
+
+        (
+            _mm256_unpacklo_pd(p0, p1),
+            _mm256_unpacklo_pd(p2, p3),
+            _mm256_unpackhi_pd(p0, p1),
+            _mm256_unpackhi_pd(p2, p3),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn cell_and_fraction_avx2(
+    low: __m256d,
+    high: __m256d,
+    frequency: __m256d,
+) -> (__m256i, __m256) {
+    unsafe {
+        let scaled_low = _mm256_mul_pd(low, frequency);
+        let scaled_high = _mm256_mul_pd(high, frequency);
+
+        let floor_low = _mm256_floor_pd(scaled_low);
+        let floor_high = _mm256_floor_pd(scaled_high);
+
+        let cells = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm256_cvttpd_epi32(floor_low)),
+            _mm256_cvttpd_epi32(floor_high),
+        );
+
+        let fraction = _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(_mm256_cvtpd_ps(
+                _mm256_sub_pd(scaled_low, floor_low),
+            )),
+            _mm256_cvtpd_ps(_mm256_sub_pd(scaled_high, floor_high)),
+        );
+
+        (cells, fraction)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn hash_to_gradient_index_avx2(h: __m256i) -> __m256i {
+    unsafe {
+        let mixed = _mm256_mullo_epi32(
+            _mm256_xor_si256(h, _mm256_srli_epi32::<13>(h)),
+            _mm256_set1_epi32(0x85eb_ca6b_u32 as i32),
+        );
+
+        _mm256_and_si256(
+            _mm256_xor_si256(mixed, _mm256_srli_epi32::<16>(mixed)),
+            _mm256_set1_epi32(7),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn corner_dot_avx2_fma(
+    index: __m256i,
+    dx: __m256,
+    dz: __m256,
+    gradient_x: __m256,
+    gradient_z: __m256,
+) -> __m256 {
+    unsafe {
+        let gx = _mm256_permutevar8x32_ps(gradient_x, index);
+        let gz = _mm256_permutevar8x32_ps(gradient_z, index);
+
+        _mm256_fmadd_ps(gx, dx, _mm256_mul_ps(gz, dz))
+    }
+}
+
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn lerp_avx2_f64_fma(
+    a: __m256d,
+    b: __m256d,
+    t: __m256d,
+) -> __m256d {
+    unsafe {
+        _mm256_fmadd_pd(
+            t,
+            _mm256_sub_pd(b, a),
+            a,
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn noise2d_cells_avx2_f64_fma(
+    fx: __m256d,
+    fz: __m256d,
+    gx00: __m256d,
+    gz00: __m256d,
+    gx10: __m256d,
+    gz10: __m256d,
+    gx01: __m256d,
+    gz01: __m256d,
+    gx11: __m256d,
+    gz11: __m256d,
+) -> __m256d {
+    unsafe {
+        let one = _mm256_set1_pd(1.0);
+
+        let dx1 = _mm256_sub_pd(fx, one);
+        let dz1 = _mm256_sub_pd(fz, one);
+
+        let n00 = _mm256_fmadd_pd(
+            gx00,
+            fx,
+            _mm256_mul_pd(gz00, fz),
+        );
+
+        let n10 = _mm256_fmadd_pd(
+            gx10,
+            dx1,
+            _mm256_mul_pd(gz10, fz),
+        );
+
+        let n01 = _mm256_fmadd_pd(
+            gx01,
+            fx,
+            _mm256_mul_pd(gz01, dz1),
+        );
+
+        let n11 = _mm256_fmadd_pd(
+            gx11,
+            dx1,
+            _mm256_mul_pd(gz11, dz1),
+        );
+
+        let u = fade_avx2_f64_fma(fx);
+        let v = fade_avx2_f64_fma(fz);
+
+        let lower = lerp_avx2_f64_fma(n00, n10, u);
+        let upper = lerp_avx2_f64_fma(n01, n11, u);
+
+        _mm256_mul_pd(
+            lerp_avx2_f64_fma(lower, upper, v),
+            _mm256_set1_pd(NOISE_SCALE_F64),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn fbm_dvec2_f64_avx2_fma(
+    config: &NoiseConfig,
+    points: &[DVec2; 4],
+) -> Option<[f64; 4]> {
+    unsafe {
+        let x_coordinates: [f64; 4] =
+            std::array::from_fn(|lane| points[lane].x);
+
+        let z_coordinates: [f64; 4] =
+            std::array::from_fn(|lane| points[lane].y);
+
+        let x = _mm256_loadu_pd(x_coordinates.as_ptr());
+        let z = _mm256_loadu_pd(z_coordinates.as_ptr());
+
+        let minimum_cell = _mm256_set1_pd(i32::MIN as f64);
+        let maximum_cell = _mm256_set1_pd(i32::MAX as f64);
+
+        let one_i = _mm_set1_epi32(1);
+
+        let mut frequency = config.frequency;
+        let mut amplitude = 1.0_f64;
+        let mut amplitude_sum = 0.0_f64;
+
+        let mut value = _mm256_setzero_pd();
+
+        for octave in 0..config.octaves {
+            let scaled_x = _mm256_mul_pd(
+                x,
+                _mm256_set1_pd(frequency),
+            );
+
+            let scaled_z = _mm256_mul_pd(
+                z,
+                _mm256_set1_pd(frequency),
+            );
+
+            let floor_x = _mm256_floor_pd(scaled_x);
+            let floor_z = _mm256_floor_pd(scaled_z);
+
+            let valid_x = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(
+                    floor_x,
+                    minimum_cell,
+                ),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(
+                    floor_x,
+                    maximum_cell,
+                ),
+            );
+
+            let valid_z = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(
+                    floor_z,
+                    minimum_cell,
+                ),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(
+                    floor_z,
+                    maximum_cell,
+                ),
+            );
+
+            if _mm256_movemask_pd(
+                _mm256_and_pd(valid_x, valid_z),
+            ) != 0xF {
+                return None;
+            }
+
+            let ix = _mm256_cvttpd_epi32(floor_x);
+            let iz = _mm256_cvttpd_epi32(floor_z);
+
+            let ix1 = _mm_add_epi32(ix, one_i);
+            let iz1 = _mm_add_epi32(iz, one_i);
+
+            let fx = _mm256_sub_pd(scaled_x, floor_x);
+            let fz = _mm256_sub_pd(scaled_z, floor_z);
+
+            let seed = config.seed.wrapping_add(
+                (octave as i32).wrapping_mul(1013),
+            );
+
+            let (gx00, gz00) =
+                gradient_pair_avx2_f64(ix, iz, seed);
+
+            let (gx10, gz10) =
+                gradient_pair_avx2_f64(ix1, iz, seed);
+
+            let (gx01, gz01) =
+                gradient_pair_avx2_f64(ix, iz1, seed);
+
+            let (gx11, gz11) =
+                gradient_pair_avx2_f64(ix1, iz1, seed);
+
+            let noise = noise2d_cells_avx2_f64_fma(
+                fx,
+                fz,
+                gx00,
+                gz00,
+                gx10,
+                gz10,
+                gx01,
+                gz01,
+                gx11,
+                gz11,
+            );
+
+            value = _mm256_fmadd_pd(
+                noise,
+                _mm256_set1_pd(amplitude),
+                value,
+            );
+
+            amplitude_sum += amplitude;
+            frequency *= config.lacunarity;
+            amplitude *= config.gain;
+        }
+
+        if amplitude_sum > 0.0 {
+            value = _mm256_div_pd(
+                value,
+                _mm256_set1_pd(amplitude_sum),
+            );
+        }
+
+        let mut result = [0.0_f64; 4];
+
+        _mm256_storeu_pd(result.as_mut_ptr(), value);
+
+        Some(result)
+    }
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn noise2d_cells_unscaled_avx2_fma(
+    ix: __m256i,
+    iz: __m256i,
+    fx: __m256,
+    fz: __m256,
+    seed: i32,
+    gradient_x: __m256,
+    gradient_z: __m256,
+) -> __m256 {
+    unsafe {
+        let multiplier_x = _mm256_set1_epi32(0x8da6_b343_u32 as i32);
+        let multiplier_z = _mm256_set1_epi32(0xd816_3841_u32 as i32);
+        let seed_vector = _mm256_set1_epi32(seed);
+
+        let product_x = _mm256_mullo_epi32(ix, multiplier_x);
+        let product_z = _mm256_mullo_epi32(iz, multiplier_z);
+
+        let hx0 = _mm256_xor_si256(product_x, seed_vector);
+        let hx1 = _mm256_xor_si256(
+            _mm256_add_epi32(product_x, multiplier_x),
+            seed_vector,
+        );
+        let hz0 = product_z;
+        let hz1 = _mm256_add_epi32(product_z, multiplier_z);
+
+        let index00 = hash_to_gradient_index_avx2(_mm256_xor_si256(hx0, hz0));
+        let index10 = hash_to_gradient_index_avx2(_mm256_xor_si256(hx1, hz0));
+        let index01 = hash_to_gradient_index_avx2(_mm256_xor_si256(hx0, hz1));
+        let index11 = hash_to_gradient_index_avx2(_mm256_xor_si256(hx1, hz1));
+
+        let one = _mm256_set1_ps(1.0);
+        let dx1 = _mm256_sub_ps(fx, one);
+        let dz1 = _mm256_sub_ps(fz, one);
+
+        let n00 = corner_dot_avx2_fma(index00, fx, fz, gradient_x, gradient_z);
+        let n10 = corner_dot_avx2_fma(index10, dx1, fz, gradient_x, gradient_z);
+        let n01 = corner_dot_avx2_fma(index01, fx, dz1, gradient_x, gradient_z);
+        let n11 = corner_dot_avx2_fma(index11, dx1, dz1, gradient_x, gradient_z);
+
+        let u = fade_avx2_fma(fx);
+        let v = fade_avx2_fma(fz);
+
+        let lower = lerp_avx2_fma(n00, n10, u);
+        let upper = lerp_avx2_fma(n01, n11, u);
+
+        lerp_avx2_fma(lower, upper, v)
+    }
+}
 #[inline]
 fn hash2_i64(x: i64, z: i64, seed: i32) -> u32 {
     if let (Ok(x32), Ok(z32)) = (i32::try_from(x), i32::try_from(z)) {
@@ -1741,60 +2253,8 @@ pub unsafe fn fbm_dvec2_f32_avx2(
         Some(result)
     }
 }
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn noise2d_cells_avx2_fma(
-    ix: __m256i,
-    iz: __m256i,
-    fx: __m256,
-    fz: __m256,
-    seed: i32,
-) -> __m256 {
-    unsafe {
-        let one = _mm256_set1_ps(1.0);
-        let one_i = _mm256_set1_epi32(1);
 
-        let ix1 = _mm256_add_epi32(ix, one_i);
-        let iz1 = _mm256_add_epi32(iz, one_i);
 
-        let n00 = gradient_dot_avx2_fma(ix, iz, fx, fz, seed);
-
-        let n10 = gradient_dot_avx2_fma(
-            ix1,
-            iz,
-            _mm256_sub_ps(fx, one),
-            fz,
-            seed,
-        );
-
-        let n01 = gradient_dot_avx2_fma(
-            ix,
-            iz1,
-            fx,
-            _mm256_sub_ps(fz, one),
-            seed,
-        );
-
-        let n11 = gradient_dot_avx2_fma(
-            ix1,
-            iz1,
-            _mm256_sub_ps(fx, one),
-            _mm256_sub_ps(fz, one),
-            seed,
-        );
-
-        let u = fade_avx2_fma(fx);
-        let v = fade_avx2_fma(fz);
-
-        let lower = lerp_avx2_fma(n00, n10, u);
-        let upper = lerp_avx2_fma(n01, n11, u);
-
-        _mm256_mul_ps(
-            lerp_avx2_fma(lower, upper, v),
-            _mm256_set1_ps(NOISE_SCALE),
-        )
-    }
-}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -1803,124 +2263,87 @@ pub unsafe fn fbm_dvec2_f32_avx2_fma(
     points: &[DVec2; 8],
 ) -> Option<[f32; 8]> {
     unsafe {
-        let mut x_coordinates = [0.0_f64; 8];
-        let mut z_coordinates = [0.0_f64; 8];
-
-        for lane in 0..8 {
-            x_coordinates[lane] = points[lane].x;
-            z_coordinates[lane] = points[lane].y;
-        }
-
-        let x_low = _mm256_loadu_pd(x_coordinates.as_ptr());
-        let x_high = _mm256_loadu_pd(x_coordinates.as_ptr().add(4));
-
-        let z_low = _mm256_loadu_pd(z_coordinates.as_ptr());
-        let z_high = _mm256_loadu_pd(z_coordinates.as_ptr().add(4));
-
-        let minimum_cell = _mm256_set1_pd(i32::MIN as f64);
-        let maximum_cell = _mm256_set1_pd(i32::MAX as f64);
-
-        let mut frequency = config.frequency;
         let gain = config.gain as f32;
 
+        let mut max_frequency = 0.0_f64;
+        let mut frequency = config.frequency;
         let mut amplitude = 1.0_f32;
         let mut amplitude_sum = 0.0_f32;
 
+        for _ in 0..config.octaves {
+            if !frequency.is_finite() {
+                return None;
+            }
+
+            max_frequency = max_frequency.max(frequency.abs());
+            amplitude_sum += amplitude;
+            frequency *= config.lacunarity;
+            amplitude *= gain;
+        }
+
+        if !(amplitude_sum > 0.0) {
+            return Some([0.0_f32; 8]);
+        }
+
+        let (x_low, x_high, z_low, z_high) =
+            deinterleave_dvec2_avx2_permuted(points);
+
+        let abs_mask = _mm256_castsi256_pd(
+            _mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF),
+        );
+        let coordinate_limit = _mm256_set1_pd(2.0e9 / max_frequency);
+
+        let x_valid = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_LT_OQ>(
+                _mm256_and_pd(x_low, abs_mask),
+                coordinate_limit,
+            ),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(
+                _mm256_and_pd(x_high, abs_mask),
+                coordinate_limit,
+            ),
+        );
+
+        let z_valid = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_LT_OQ>(
+                _mm256_and_pd(z_low, abs_mask),
+                coordinate_limit,
+            ),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(
+                _mm256_and_pd(z_high, abs_mask),
+                coordinate_limit,
+            ),
+        );
+
+        if _mm256_movemask_pd(_mm256_and_pd(x_valid, z_valid)) != 0xF {
+            return None;
+        }
+
+        let gradient_x = _mm256_loadu_ps(GRADIENT_X.as_ptr());
+        let gradient_z = _mm256_loadu_ps(GRADIENT_Z.as_ptr());
+
+        let mut frequency = config.frequency;
+        let mut amplitude = 1.0_f32;
         let mut value = _mm256_setzero_ps();
 
         for octave in 0..config.octaves {
             let frequency_pd = _mm256_set1_pd(frequency);
 
-            let scaled_x_low = _mm256_mul_pd(x_low, frequency_pd);
-            let scaled_x_high = _mm256_mul_pd(x_high, frequency_pd);
-
-            let scaled_z_low = _mm256_mul_pd(z_low, frequency_pd);
-            let scaled_z_high = _mm256_mul_pd(z_high, frequency_pd);
-
-            let floor_x_low = _mm256_floor_pd(scaled_x_low);
-            let floor_x_high = _mm256_floor_pd(scaled_x_high);
-
-            let floor_z_low = _mm256_floor_pd(scaled_z_low);
-            let floor_z_high = _mm256_floor_pd(scaled_z_high);
-
-            let valid_x_low = _mm256_and_pd(
-                _mm256_cmp_pd::<_CMP_GE_OQ>(floor_x_low, minimum_cell),
-                _mm256_cmp_pd::<_CMP_LT_OQ>(floor_x_low, maximum_cell),
-            );
-
-            let valid_x_high = _mm256_and_pd(
-                _mm256_cmp_pd::<_CMP_GE_OQ>(floor_x_high, minimum_cell),
-                _mm256_cmp_pd::<_CMP_LT_OQ>(floor_x_high, maximum_cell),
-            );
-
-            let valid_z_low = _mm256_and_pd(
-                _mm256_cmp_pd::<_CMP_GE_OQ>(floor_z_low, minimum_cell),
-                _mm256_cmp_pd::<_CMP_LT_OQ>(floor_z_low, maximum_cell),
-            );
-
-            let valid_z_high = _mm256_and_pd(
-                _mm256_cmp_pd::<_CMP_GE_OQ>(floor_z_high, minimum_cell),
-                _mm256_cmp_pd::<_CMP_LT_OQ>(floor_z_high, maximum_cell),
-            );
-
-            if _mm256_movemask_pd(_mm256_and_pd(valid_x_low, valid_z_low)) != 0xF
-                || _mm256_movemask_pd(_mm256_and_pd(valid_x_high, valid_z_high)) != 0xF
-            {
-                return None;
-            }
-
-            let ix_low = _mm256_cvttpd_epi32(floor_x_low);
-            let ix_high = _mm256_cvttpd_epi32(floor_x_high);
-
-            let iz_low = _mm256_cvttpd_epi32(floor_z_low);
-            let iz_high = _mm256_cvttpd_epi32(floor_z_high);
-
-            let ix = _mm256_insertf128_si256::<1>(
-                _mm256_castsi128_si256(ix_low),
-                ix_high,
-            );
-
-            let iz = _mm256_insertf128_si256::<1>(
-                _mm256_castsi128_si256(iz_low),
-                iz_high,
-            );
-
-            let fx_low = _mm256_cvtpd_ps(
-                _mm256_sub_pd(scaled_x_low, floor_x_low),
-            );
-
-            let fx_high = _mm256_cvtpd_ps(
-                _mm256_sub_pd(scaled_x_high, floor_x_high),
-            );
-
-            let fz_low = _mm256_cvtpd_ps(
-                _mm256_sub_pd(scaled_z_low, floor_z_low),
-            );
-
-            let fz_high = _mm256_cvtpd_ps(
-                _mm256_sub_pd(scaled_z_high, floor_z_high),
-            );
-
-            let fx = _mm256_insertf128_ps::<1>(
-                _mm256_castps128_ps256(fx_low),
-                fx_high,
-            );
-
-            let fz = _mm256_insertf128_ps::<1>(
-                _mm256_castps128_ps256(fz_low),
-                fz_high,
-            );
+            let (ix, fx) = cell_and_fraction_avx2(x_low, x_high, frequency_pd);
+            let (iz, fz) = cell_and_fraction_avx2(z_low, z_high, frequency_pd);
 
             let seed = config.seed.wrapping_add(
                 (octave as i32).wrapping_mul(1013),
             );
 
-            let noise = noise2d_cells_avx2_fma(
+            let noise = noise2d_cells_unscaled_avx2_fma(
                 ix,
                 iz,
                 fx,
                 fz,
                 seed,
+                gradient_x,
+                gradient_z,
             );
 
             value = _mm256_fmadd_ps(
@@ -1929,21 +2352,22 @@ pub unsafe fn fbm_dvec2_f32_avx2_fma(
                 value,
             );
 
-            amplitude_sum += amplitude;
             frequency *= config.lacunarity;
             amplitude *= gain;
         }
 
-        if amplitude_sum > 0.0 {
-            value = _mm256_div_ps(
-                value,
-                _mm256_set1_ps(amplitude_sum),
-            );
-        }
+        let normalized = _mm256_mul_ps(
+            value,
+            _mm256_set1_ps(NOISE_SCALE / amplitude_sum),
+        );
+
+        let ordered = _mm256_permutevar8x32_ps(
+            normalized,
+            _mm256_setr_epi32(0, 2, 1, 3, 4, 6, 5, 7),
+        );
 
         let mut result = [0.0_f32; 8];
-
-        _mm256_storeu_ps(result.as_mut_ptr(), value);
+        _mm256_storeu_ps(result.as_mut_ptr(), ordered);
 
         Some(result)
     }

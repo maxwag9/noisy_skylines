@@ -6,6 +6,72 @@ use std::time::Instant;
 
 use noisy_skylines::presets::{CompiledPreset, NoiseConfig, compile_preset, fbm_dvec2_f32, fbm_scalar, noise2d};
 
+fn measure_generation(
+    iterations: usize,
+    mut run: impl FnMut(),
+) -> std::time::Duration {
+    let start = Instant::now();
+
+    for _ in 0..iterations {
+        run();
+    }
+
+    start.elapsed()
+}
+
+fn sample_throughput(
+    count: usize,
+    iterations: usize,
+    elapsed: std::time::Duration,
+) -> f64 {
+    count as f64 * iterations as f64
+        / elapsed.as_secs_f64()
+        / 1_000_000.0
+}
+
+fn print_benchmark_pair(
+    title: &str,
+    first_name: &str,
+    first_elapsed: std::time::Duration,
+    second_name: &str,
+    second_elapsed: std::time::Duration,
+    count: usize,
+    iterations: usize,
+    speedup_label: &str,
+    speedup: f64,
+) {
+    println!();
+    println!("{title}");
+    println!("Samples per pass:    {count}");
+    println!("Iterations:          {iterations}");
+    println!("{first_name} time: {first_elapsed:?}");
+    println!("{second_name} time: {second_elapsed:?}");
+    println!(
+        "{first_name} throughput: {:.2} M samples/s",
+        sample_throughput(count, iterations, first_elapsed)
+    );
+    println!(
+        "{second_name} throughput: {:.2} M samples/s",
+        sample_throughput(count, iterations, second_elapsed)
+    );
+    println!("{speedup_label}: {speedup:.2}x");
+    println!("==============================================");
+}
+
+fn assert_close_f64(actual: &[f64], expected: &[f64]) {
+    assert_eq!(actual.len(), expected.len());
+
+    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+        let difference = (actual - expected).abs();
+        let tolerance = 1e-9 * expected.abs().max(1.0);
+
+        assert!(
+            difference <= tolerance,
+            "Mismatch at {index}: automatic={actual}, scalar={expected}, difference={difference}, tolerance={tolerance}"
+        );
+    }
+}
+
 fn continental_preset() -> CompiledPreset {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("presets")
@@ -267,189 +333,348 @@ fn continental_terrain_is_finite_and_non_flat() {
     );
 }
 
+
 #[test]
 #[ignore = "Manual performance benchmark. Run with cargo test --release -- --ignored --nocapture"]
-fn benchmark_continental_generation() {
+fn benchmark_vec2_f32_to_f32_scalar_vs_auto() {
     let preset = CompiledPreset::default();
 
     let side = 256;
     let count = side * side;
-    let iterations = 8;
+    let iterations = 64;
 
     let points = generate_coordinates(count);
 
-    let mut scalar_output = vec![0.0; count];
-    let mut automatic_output = vec![0.0; count];
-
-    let scalar_start = Instant::now();
-
-    for _ in 0..iterations {
-        scalar_output.append(&mut GenWorkspace::execute_muted(&preset, points.as_slice(), Some(GenBackend::Scalar)));
-    }
-
-    let scalar_elapsed = scalar_start.elapsed();
-
-    let automatic_start = Instant::now();
-
-    for _ in 0..iterations {
-        automatic_output.append(&mut GenWorkspace::execute_muted(&preset, points.as_slice(), None));
-    }
-
-    let automatic_elapsed = automatic_start.elapsed();
-
-    std::hint::black_box(
-        scalar_output.iter().copied().sum::<f32>(),
+    let scalar_output = GenWorkspace::execute_muted::<_, f32>(
+        &preset,
+        points.as_slice(),
+        Some(GenBackend::Scalar),
     );
 
-    std::hint::black_box(
-        automatic_output.iter().copied().sum::<f32>(),
+    let automatic_output = GenWorkspace::execute_muted::<_, f32>(
+        &preset,
+        points.as_slice(),
+        None,
     );
 
     assert_close(&automatic_output, &scalar_output);
 
-    let total_samples = (count * iterations) as f64;
+    let scalar_elapsed = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f32>(
+                &preset,
+                std::hint::black_box(points.as_slice()),
+                Some(GenBackend::Scalar),
+            ),
+        );
+    });
 
-    let scalar_rate =
-        total_samples / scalar_elapsed.as_secs_f64() / 1_000_000.0;
+    let automatic_elapsed = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f32>(
+                &preset,
+                std::hint::black_box(points.as_slice()),
+                None,
+            ),
+        );
+    });
 
-    let automatic_rate =
-        total_samples / automatic_elapsed.as_secs_f64() / 1_000_000.0;
-
-    let speedup = scalar_elapsed.as_secs_f64()
-        / automatic_elapsed.as_secs_f64();
-
-    println!();
-    println!("========== NOISY SKYLINES BENCHMARK ==========");
-    println!("Automatic Backend:   {:?}", GenBackend::detected());
-    println!("Samples per pass:    {count}");
-    println!("Iterations:          {iterations}");
-    println!("Scalar time:         {scalar_elapsed:?}");
-    println!("Automatic time:      {automatic_elapsed:?}");
-    println!("Scalar throughput:   {scalar_rate:.2} M samples/s");
-    println!("Automatic throughput:{automatic_rate:.2} M samples/s");
-    println!("Speedup:             {speedup:.2}x");
-    println!("==============================================");
+    print_benchmark_pair(
+        "========== Vec2 (f32) -> f32: Scalar vs Automatic ==========",
+        "Scalar",
+        scalar_elapsed,
+        "Automatic",
+        automatic_elapsed,
+        count,
+        iterations,
+        "Speedup",
+        scalar_elapsed.as_secs_f64() / automatic_elapsed.as_secs_f64(),
+    );
 }
-
 #[test]
 #[ignore = "Manual performance benchmark. Run with cargo test --release -- --ignored --nocapture"]
-fn benchmark_continental_generation_f64() {
+fn benchmark_vec2_f32_to_f32_vs_f64_auto() {
     let preset = CompiledPreset::default();
 
     let side = 256;
     let count = side * side;
-    let iterations = 8;
+    let iterations = 64;
 
     let points = generate_coordinates(count);
 
-    let mut f32_output: Vec<f32> = vec![0.0; count];
-    let mut f64_output: Vec<f64> = vec![0.0; count];
+    let f32_elapsed = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f32>(
+                &preset,
+                std::hint::black_box(points.as_slice()),
+                None,
+            ),
+        );
+    });
 
-    let f32_start = Instant::now();
+    let f64_elapsed = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f64>(
+                &preset,
+                std::hint::black_box(points.as_slice()),
+                None,
+            ),
+        );
+    });
 
-    for _ in 0..iterations {
-        f32_output.append(&mut GenWorkspace::execute_muted(&preset, points.as_slice(), None));
-    }
-
-    let f32_elapsed = f32_start.elapsed();
-
-    let f64_start = Instant::now();
-
-    for _ in 0..iterations {
-        f64_output.append(&mut GenWorkspace::execute_muted(&preset, points.as_slice(), None));
-    }
-
-    let f64_elapsed = f64_start.elapsed();
-
-    std::hint::black_box(
-        f32_output.iter().copied().sum::<f32>(),
+    print_benchmark_pair(
+        "========== Vec2 (f32) -> f32 vs f64: Automatic ==========",
+        "F32 output",
+        f32_elapsed,
+        "F64 output",
+        f64_elapsed,
+        count,
+        iterations,
+        "F32 output speedup",
+        f64_elapsed.as_secs_f64() / f32_elapsed.as_secs_f64(),
     );
-
-    std::hint::black_box(
-        f64_output.iter().copied().sum::<f64>(),
-    );
-
-    let total_samples = (count * iterations) as f64;
-
-    let f32_rate =
-        total_samples / f32_elapsed.as_secs_f64() / 1_000_000.0;
-
-    let f64_rate =
-        total_samples / f64_elapsed.as_secs_f64() / 1_000_000.0;
-
-    let speedup = f64_elapsed.as_secs_f64()
-        / f32_elapsed.as_secs_f64();
-
-    println!();
-    println!("========== NOISY SKYLINES BENCHMARK - Vec2 (f32) into F32 vs F64 automatic ==========");
-    println!("Backend:             {}", GenBackend::detected());
-    println!("Samples per pass:    {count}");
-    println!("Iterations:          {iterations}");
-    println!("F32 time:         {f32_elapsed:?}");
-    println!("F64 time:      {f64_elapsed:?}");
-    println!("F32 throughput:   {f32_rate:.2} M samples/s");
-    println!("F64 throughput:{f64_rate:.2} M samples/s");
-    println!("Speedup:             {speedup:.2}x");
-    println!("==============================================");
 }
 #[test]
 #[ignore = "Manual performance benchmark. Run with cargo test --release -- --ignored --nocapture"]
-fn benchmark_continental_generation_f64_dvec() {
+fn benchmark_dvec2_f64_to_f32_vs_f64_auto() {
     let preset = CompiledPreset::default();
 
     let side = 256;
     let count = side * side;
-    let iterations = 8;
+    let iterations = 64;
 
     let points = generate_coordinates_d(count);
 
-    let mut f32_output: Vec<f32> = vec![0.0; count];
-    let mut f64_output: Vec<f64> = vec![0.0; count];
+    let f32_elapsed = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f32>(
+                &preset,
+                std::hint::black_box(points.as_slice()),
+                None,
+            ),
+        );
+    });
 
-    let f32_start = Instant::now();
+    let f64_elapsed = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f64>(
+                &preset,
+                std::hint::black_box(points.as_slice()),
+                None,
+            ),
+        );
+    });
 
-    for _ in 0..iterations {
-        f32_output.append(&mut GenWorkspace::execute_muted::<_, f32>(&preset, points.as_slice(), None));
-    }
+    print_benchmark_pair(
+        "========== DVec2 (f64) -> f32 vs f64: Automatic ==========",
+        "F32 output",
+        f32_elapsed,
+        "F64 output",
+        f64_elapsed,
+        count,
+        iterations,
+        "F32 output speedup",
+        f64_elapsed.as_secs_f64() / f32_elapsed.as_secs_f64(),
+    );
+}
+#[test]
+#[ignore = "Manual performance benchmark. Run with cargo test --release -- --ignored --nocapture"]
+fn benchmark_all_scalar_vs_auto() {
+    let preset = CompiledPreset::default();
 
-    let f32_elapsed = f32_start.elapsed();
+    let side = 256;
+    let count = side * side;
+    let iterations = 64;
 
-    let f64_start = Instant::now();
+    let vec2_points = generate_coordinates(count);
+    let dvec2_points = generate_coordinates_d(count);
 
-    for _ in 0..iterations {
-        f64_output.append(&mut GenWorkspace::execute_muted::<_, f64>(&preset, points.as_slice(), None));
-    }
-
-    let f64_elapsed = f64_start.elapsed();
-
-    std::hint::black_box(
-        f32_output.iter().copied().sum::<f32>(),
+    let vec2_f32_scalar = GenWorkspace::execute_muted::<_, f32>(
+        &preset,
+        vec2_points.as_slice(),
+        Some(GenBackend::Scalar),
     );
 
-    std::hint::black_box(
-        f64_output.iter().copied().sum::<f64>(),
+    let vec2_f32_auto = GenWorkspace::execute_muted::<_, f32>(
+        &preset,
+        vec2_points.as_slice(),
+        None,
     );
 
-    let total_samples = (count * iterations) as f64;
+    let vec2_f64_scalar = GenWorkspace::execute_muted::<_, f64>(
+        &preset,
+        vec2_points.as_slice(),
+        Some(GenBackend::Scalar),
+    );
 
-    let f32_rate =
-        total_samples / f32_elapsed.as_secs_f64() / 1_000_000.0;
+    let vec2_f64_auto = GenWorkspace::execute_muted::<_, f64>(
+        &preset,
+        vec2_points.as_slice(),
+        None,
+    );
 
-    let f64_rate =
-        total_samples / f64_elapsed.as_secs_f64() / 1_000_000.0;
+    let dvec2_f32_scalar = GenWorkspace::execute_muted::<_, f32>(
+        &preset,
+        dvec2_points.as_slice(),
+        Some(GenBackend::Scalar),
+    );
 
-    let speedup = f64_elapsed.as_secs_f64()
-        / f32_elapsed.as_secs_f64();
+    let dvec2_f32_auto = GenWorkspace::execute_muted::<_, f32>(
+        &preset,
+        dvec2_points.as_slice(),
+        None,
+    );
+
+    let dvec2_f64_scalar = GenWorkspace::execute_muted::<_, f64>(
+        &preset,
+        dvec2_points.as_slice(),
+        Some(GenBackend::Scalar),
+    );
+
+    let dvec2_f64_auto = GenWorkspace::execute_muted::<_, f64>(
+        &preset,
+        dvec2_points.as_slice(),
+        None,
+    );
+
+    assert_close(&vec2_f32_auto, &vec2_f32_scalar);
+    assert_close_f64(&vec2_f64_auto, &vec2_f64_scalar);
+    assert_close(&dvec2_f32_auto, &dvec2_f32_scalar);
+    assert_close_f64(&dvec2_f64_auto, &dvec2_f64_scalar);
+
+    let vec2_f32_scalar_time = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f32>(
+                &preset,
+                std::hint::black_box(vec2_points.as_slice()),
+                Some(GenBackend::Scalar),
+            ),
+        );
+    });
+
+    let vec2_f32_auto_time = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f32>(
+                &preset,
+                std::hint::black_box(vec2_points.as_slice()),
+                None,
+            ),
+        );
+    });
+
+    let vec2_f64_scalar_time = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f64>(
+                &preset,
+                std::hint::black_box(vec2_points.as_slice()),
+                Some(GenBackend::Scalar),
+            ),
+        );
+    });
+
+    let vec2_f64_auto_time = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f64>(
+                &preset,
+                std::hint::black_box(vec2_points.as_slice()),
+                None,
+            ),
+        );
+    });
+
+    let dvec2_f32_scalar_time = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f32>(
+                &preset,
+                std::hint::black_box(dvec2_points.as_slice()),
+                Some(GenBackend::Scalar),
+            ),
+        );
+    });
+
+    let dvec2_f32_auto_time = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f32>(
+                &preset,
+                std::hint::black_box(dvec2_points.as_slice()),
+                None,
+            ),
+        );
+    });
+
+    let dvec2_f64_scalar_time = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f64>(
+                &preset,
+                std::hint::black_box(dvec2_points.as_slice()),
+                Some(GenBackend::Scalar),
+            ),
+        );
+    });
+
+    let dvec2_f64_auto_time = measure_generation(iterations, || {
+        std::hint::black_box(
+            GenWorkspace::execute_muted::<_, f64>(
+                &preset,
+                std::hint::black_box(dvec2_points.as_slice()),
+                None,
+            ),
+        );
+    });
 
     println!();
-    println!("========== NOISY SKYLINES BENCHMARK - DVec2 (f64) into F32 vs F64 automatic ==========");
-    println!("Backend:             {}", GenBackend::detected());
-    println!("Samples per pass:    {count}");
-    println!("Iterations:          {iterations}");
-    println!("F32 time:         {f32_elapsed:?}");
-    println!("F64 time:      {f64_elapsed:?}");
-    println!("F32 throughput:   {f32_rate:.2} M samples/s");
-    println!("F64 throughput:{f64_rate:.2} M samples/s");
-    println!("Speedup:             {speedup:.2}x");
-    println!("==============================================");
+    println!("========== COMPLETE SCALAR VS AUTOMATIC MATRIX ==========");
+    println!("Automatic backend: {:?}", GenBackend::detected());
+    println!("Samples per pass:  {count}");
+    println!("Iterations:        {iterations}");
+
+    print_benchmark_pair(
+        "Vec2 (f32) -> f32",
+        "Scalar",
+        vec2_f32_scalar_time,
+        "Automatic",
+        vec2_f32_auto_time,
+        count,
+        iterations,
+        "Speedup",
+        vec2_f32_scalar_time.as_secs_f64() / vec2_f32_auto_time.as_secs_f64(),
+    );
+
+    print_benchmark_pair(
+        "Vec2 (f32) -> f64",
+        "Scalar",
+        vec2_f64_scalar_time,
+        "Automatic",
+        vec2_f64_auto_time,
+        count,
+        iterations,
+        "Speedup",
+        vec2_f64_scalar_time.as_secs_f64() / vec2_f64_auto_time.as_secs_f64(),
+    );
+
+    print_benchmark_pair(
+        "DVec2 (f64) -> f32",
+        "Scalar",
+        dvec2_f32_scalar_time,
+        "Automatic",
+        dvec2_f32_auto_time,
+        count,
+        iterations,
+        "Speedup",
+        dvec2_f32_scalar_time.as_secs_f64() / dvec2_f32_auto_time.as_secs_f64(),
+    );
+
+    print_benchmark_pair(
+        "DVec2 (f64) -> f64",
+        "Scalar",
+        dvec2_f64_scalar_time,
+        "Automatic",
+        dvec2_f64_auto_time,
+        count,
+        iterations,
+        "Speedup",
+        dvec2_f64_scalar_time.as_secs_f64() / dvec2_f64_auto_time.as_secs_f64(),
+    );
+
+    println!("=========================================================");
 }
